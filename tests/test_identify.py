@@ -17,6 +17,7 @@ from rebot.bindings import ArmBinding
 from rebot.devices import robstride
 from rebot.devices.robstride import MODELS
 from rebot.model import gravity, gravity_fit, gravity_trials
+from rebot.runtime import robot
 from rebot.model.motion_collision import MotionCollision, PATH_STEP_RAD
 from rebot.model.trajectory import (MOTION_KD, MOTION_KP, TrajectoryTracker, minimum_jerk,
                                     movement_duration, plain)
@@ -580,7 +581,7 @@ class CollectTests(unittest.TestCase):
         self.virtual = VirtualMotors()
         self.arm = binding("right", np.full(6, .2) - gravity_fit.clearance_pose(0), dict(self.virtual.uids))
         patch_hardware(self, {"can0": self.virtual}, {"right": self.arm}, modules=(identify,))
-        configured = patch.object(identify, "load_arms", return_value={"right": {}})
+        configured = patch.object(robot, "load_arms", return_value={"right": {}})
         configured.start()
         self.addCleanup(configured.stop)
         self.keys = MagicMock()
@@ -656,8 +657,8 @@ class CollectTests(unittest.TestCase):
     def test_bound_parked_arm_is_read_without_motor_commands(self):
         virtual = VirtualMotors(offset=20)
         arm = binding("left", .05, virtual.uids)
-        with patch_hardware(self, {"can0": virtual}, {"left": arm, "right": binding()}, modules=(identify,)), \
-                patch.object(identify, "load_arms", return_value={"left": {}, "right": {}}):
+        with patch_hardware(self, {"can0": virtual}, {"left": arm, "right": binding()}, modules=(robot,)), \
+                patch.object(robot, "load_arms", return_value={"left": {}, "right": {}}):
             collision = identify.workstation_check(ARM_BINDINGS, "right", robstride.MotorBus)
         self.assertAlmostEqual(collision.data.joint("left_joint6").qpos[0], .15)
         self.assertGreater(collision.data.joint("left_joint_left").qpos[0], 0.)

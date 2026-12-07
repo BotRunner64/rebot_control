@@ -11,16 +11,30 @@ import sys
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from rebot.bindings import SIDES, select_arms
+from rebot.bindings import SIDES, load_arms, select_arms
 from rebot.devices.robstride import MotorBus
 from rebot.model.gravity import GravityModel
 from rebot.model.gripper import load_gripper_settings
 from rebot.model.kinematics import CartesianIK
 from rebot.model.limits import GRIPPER_OPEN_DEG, validate_tracking_error
+from rebot.model.motion_collision import MotionCollision
 from rebot.paths import ARM_BINDINGS, CONTROL_SETTINGS, GRIPPER_SETTINGS
 from rebot.runtime.arm import Arm, open_arms
 from rebot.runtime.worker import ArmWorker
 from rebot.settings import load_settings
+
+
+def workstation_check(config, side, bus_factory):
+    other = "left" if side == "right" else "right"
+    parked = None
+    if other in load_arms(config):
+        binding = select_arms(config, "both")[other]
+        with bus_factory(binding.channel, binding.models, motor_count=7) as bus:
+            binding.verify(bus)
+            parked = np.asarray(bus.positions()) - binding.reference
+    else:
+        print(f"Single-arm layout: no {other} arm is bound or included in the collision check.", flush=True)
+    return MotionCollision(side, parked)
 
 
 def decode_targets(values):

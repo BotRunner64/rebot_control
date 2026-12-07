@@ -11,7 +11,7 @@ import time
 import numpy as np
 import yaml
 
-from rebot.bindings import SIDES, load_arms, select_arms
+from rebot.bindings import SIDES, select_arms
 from rebot.devices.robstride import MotorBus
 from rebot.model.arrays import vector6
 from rebot.model.gravity import GravityModel, check_binding, digest
@@ -19,11 +19,11 @@ from rebot.model.gravity_fit import (CLEARANCE, SAMPLE_S, SETTLE_S, candidate_sc
                                      make_plan, path_check, planned_entry, positive, validate,
                                      validate_plan, write_yaml)
 from rebot.model.gravity_trials import compare_holds, compare_payload
-from rebot.model.motion_collision import MotionCollision
 from rebot.model.trajectory import (SAMPLING_SPEED, MotionLog, MotionStats, TrajectoryTracker,
                                     minimum_jerk, movement_duration, plain)
 from rebot.paths import ARM_BINDINGS, CONTROL_SETTINGS, RUNS
 from rebot.runtime.arm import Arm
+from rebot.runtime.robot import workstation_check
 from rebot.runtime.console import StopKey, StopSignal, stop_signals
 from rebot.settings import load_settings
 
@@ -166,19 +166,6 @@ def read_current_pose(config, side, *, bus_factory=MotorBus):
     with bus_factory(binding.channel, binding.models) as bus:
         binding.verify(bus)
         return vector6(bus.positions(), "positions") - binding.reference[:6]
-
-
-def workstation_check(config, side, bus_factory):
-    other = "left" if side == "right" else "right"
-    parked = None
-    if other in load_arms(config):
-        binding = select_arms(config, "both")[other]
-        with bus_factory(binding.channel, binding.models, motor_count=7) as bus:
-            binding.verify(bus)
-            parked = np.asarray(bus.positions()) - binding.reference
-    else:
-        print(f"Single-arm layout: no {other} arm is bound or included in the collision check.", flush=True)
-    return MotionCollision(side, parked)
 
 
 def preflight(plans, side="right", config=ARM_BINDINGS, settings_path=CONTROL_SETTINGS, *,
