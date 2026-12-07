@@ -14,6 +14,7 @@ COMMANDS = {
     "teleop": ("rebot.apps.teleop", "Teleoperate the followers with the Star Arm leaders"),
     "collect": ("rebot.apps.collect", "Teleoperate and record one dataset recording"),
     "ee": ("rebot.apps.ee", "End-effector pose control (simulation by default)"),
+    "latency": ("rebot.apps.latency", "Measure one physical arm's command-to-feedback tracking delay"),
     "policy": ("rebot.apps.policy", "Dual-arm control from a remote policy server"),
     "process": ("rebot.apps.process", "Review recordings and export annotated episodes"),
     "cameras": ("rebot.apps.cameras", "Preview webcams in the browser"),

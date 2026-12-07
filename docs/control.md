@@ -237,3 +237,17 @@ rebot identify replay runs/calibration/right/<历史运行>/data.jsonl --output 
 ```
 
 复算只读取已完成的版本 3 双向采样日志。查看 `report.json` 中的留出误差、正反向半差和两种力矩信号的差异。拟合可用时在输出目录生成 `calibration.yaml`，可直接用于 `rebot guide --calibration`。
+
+## 遥操作测量手臂跟踪延迟
+
+```bash
+rebot latency --side right
+```
+
+启动前对齐主从臂姿态，托住主手，在无接触空间内移动所选手臂。做几次速度和方向不同的平移、转腕，尽量从静止开始、回到起点后静止片刻。按 Q、空格、Esc 或 Ctrl-C 结束采样，从臂保持当前位置，随后计算延迟。使用标准遥操作映射和 200 Hz 从臂伺服，只驱动所选臂的 J1–J6。
+
+结果在 `runs/latency/<side>/<时间>/`，也可用 `--output` 指定新目录。`<side>_joints.csv` 保存每次从臂伺服调用前的时间、已映射的六轴目标、六轴反馈及各自的主机接收时间。`trace.csv` 保存两条末端轨迹及各自的单调时钟时间戳。两条轨迹都按从臂模型、同一工具坐标系做 FK，位置单位为米，旋转矩阵按列展开。实测末端时间取六轴反馈的最晚接收时刻。
+
+沿用 [UMI 的轨迹互相关算法](https://github.com/real-stanford/universal_manipulation_interface/blob/main/umi/common/latency_util.py)，在共同时间段按 1 ms 重采样，联合标准化后取互相关峰。`result.json` 列出三个基座平移分量和相对于起始目标朝向的三个旋转向量分量。正的 `lag_ms` 表示反馈落后。采样覆盖不足 2 秒、分量运动不足或相关性弱时不给出相应估计。若旋转向量跨越 π 的分支边界，则跳过转动分量。建议比较多个换向段，单调运动或规则周期运动可能给出含混的峰值。
+
+`end_to_end_ms` 是可用分量延迟的中位数，包括伺服调用、机械跟踪及反馈返回的耗时。只有传入独立标定的 `--feedback-delay-ms` 时才输出扣除该值的 `execution_delay_ms`。1 ms 是计算网格间隔，测量精度还取决于采样、运动幅度和重复性。

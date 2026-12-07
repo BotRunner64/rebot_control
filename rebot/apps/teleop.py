@@ -11,6 +11,7 @@ every device is verified, and stops everything when any worker fails.
 """
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 import math
 import multiprocessing as mp
@@ -170,13 +171,14 @@ def target_worker(plan, sources, targets, link, ready):
 
 
 def motor_worker(name, side, plan, targets, link, ready, prepared, enabled, bus_factory,
-                 recording_samples=None):
+                 recording_samples=None, trace_factory=None):
     if recording_samples is not None:
         from rebot.data.recording import publish_feedback
 
     stop = link.stop
     index = plan.sides.index(side)
-    with plan.arm(side, stop, bus_factory) as arm, stop_on_error(stop):
+    trace = nullcontext() if trace_factory is None else trace_factory(side)
+    with trace as write_sample, plan.arm(side, stop, bus_factory) as arm, stop_on_error(stop):
         ready.set()
         if not link.wait("prepare"):
             return
@@ -211,8 +213,11 @@ def motor_worker(name, side, plan, targets, link, ready, prepared, enabled, bus_
                 # Validate the consumer boundary as well as the mapper output.
                 if np.any(target < arm.range.lower) or np.any(target > arm.range.upper):
                     raise ValueError("Shared target exceeds the configured motor range.")
+                command_at = time.monotonic()
                 if not arm.servo(target, began):
                     break
+                if write_sample is not None:
+                    write_sample(command_at, target, arm.feedback_states(), arm.q)
                 if recording_samples is not None:
                     publish_feedback(recording_samples, side, arm.feedback_states())
                 timing.complete(began, source_at)
@@ -396,9 +401,9 @@ def make_plan(config=ARM_BINDINGS, leader_config=LEADER_BINDINGS, settings_path=
     return plan
 
 
-def teleop(plan, *, recording=None, source_factory=StarArmSource, bus_factory=MotorBus,
+def teleop(plan, *, recording=None, trace_factory=None, source_factory=StarArmSource, bus_factory=MotorBus,
            startup_timeout=15., shutdown_timeout=5.):
-    """Run until stopped. `recording` (RecordingOptions) also records one dataset recording."""
+    """Run until stopped. A trace factory opens an optional per-side sink in the motor worker."""
     session = None
     try:
         if recording is not None:
@@ -418,7 +423,7 @@ def teleop(plan, *, recording=None, source_factory=StarArmSource, bus_factory=Mo
             supervisor.add(f"motor-{side}", motor_worker, f"motor-{side}", side, plan, targets,
                            supervisor.link, supervisor.ack("ready"), supervisor.ack("prepared"),
                            supervisor.ack("enabled"), bus_factory,
-                           session.samples if session is not None else None)
+                           session.samples if session is not None else None, trace_factory)
         supervisor.add("target", target_worker, plan, sources, targets, supervisor.link,
                        supervisor.ack("ready"))
         try:

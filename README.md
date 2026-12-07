@@ -51,6 +51,7 @@ rebot leader calibrate right
 | `rebot ee` | 末端位姿控制（默认仿真，`--hardware` 上实机） | 仅 `--hardware` |
 | `rebot policy` | 连接远端策略服务做双臂控制 | 是 |
 | `rebot identify` | 自动重力参数辨识 | 是 |
+| `rebot latency` | 遥操作测量单臂目标与实测末端轨迹之间的延迟 | 是 |
 | `rebot process` | 回放、切分、标注并导出 LOOM LeRobot v3.0 数据集 | 否 |
 
 每个命令都支持 `--help`。
