@@ -1,50 +1,38 @@
-# 数据格式
+# Recording and export format
 
-`rebot collect` 和 `rebot policy --record` 保存可回放的连续录制。`rebot process` 把选中的片段写成 LOOM-data 的标准 LeRobot v3.0 数据集。操作步骤见[数据流程](data.md)，完整字段定义见 [LOOM-data 导出契约](https://github.com/BotRunner64/LOOM-data/blob/feba93d4df58c3fbbd2ba51a55617c3459c07ade/docs/contract/export-contract.md)。本仓库不依赖 loom-data 包：`rebot/data/contract.py` 按该契约（commit `feba93d`）自行实现同步、编码和数据集组装，输出文件与 loom-data 逐字节一致；契约更新时需要手动同步这个文件。
+[Project home](../README.md) · [Collect and export](data.md) · [Live policy messages](policy-link.md)
 
-## 连续录制
+**Frame index is the join key within an episode.** If you keep the interval [0.2 s, 1.2 s) from a 30 fps take, you get recording frames 6 through 35. Exported frame 0 holds the state and all images from frame 6. Exported frame 29 holds those from frame 35. The new timestamps start at zero.
 
-每次成功的采集生成一个 `recordings/<id>/` 目录，包含以下文件。
+## State layout
 
-| 文件 | 内容 |
-| --- | --- |
-| `recording.json` | 同步帧数、采集时使用的相机名、任务描述 |
-| `frames.parquet` | 每帧一行，含 `observation.state` 和 `task` |
-| `<camera>.mp4` | 对应相机的同步视频 |
-| `debug/` | 仅策略录制时保存的原频率诊断数据 |
+Each `observation.state` row holds 26 float32 values on disk. The [Python reader](data.md#check-the-first-episode) returns an array of shape `(frames, 26)` in float64. The same order is used for absolute policy targets inside the controller.
 
-## 时间与图像
+| Quantity | Left slice | Right slice | Meaning |
+| --- | --- | --- | --- |
+| Translation | `0:3` | `13:16` | x, y, z in meters from that arm's base |
+| Rotation | `3:12` | `16:25` | Three columns of the tool-to-base rotation |
+| Openness | `12` | `25` | Fraction of full motor travel from closure |
 
-从臂每收齐一批反馈生成一个 EEF 样本和一个夹爪样本。EEF 取前六轴最晚的接收时刻，夹爪取第七轴的接收时刻。遥操作伺服标称 200 Hz，策略控制标称 250 Hz。相机按设备实际帧率采集，GStreamer PTS 和反馈接收时刻换算到同一主机单调时钟。硬件之间没有触发同步。
+For a single frame `row = state[k]`, the left tool's approach direction expressed in its base frame is simply `row[3:6]`. To map a point from that tool frame into its base frame, use `R = row[3:12].reshape(3, 3, order="F")` and `p_base = R @ p_tool + row[:3]`.
 
-录制结束时取所有流的共同时间区间，从最晚的首样本起以 30 Hz 取帧。位置与开度线性插值，旋转用 SLERP，每路 RGB 取最近的原始帧。跨越超过 500 ms 的 state 间隙、最近 RGB 距帧时刻超过 250 ms，或共同区间不足两帧都会使本次同步失败。失败的采样留在 `.pending/<id>/`。成功录制通过目录改名一次发布。
+Each arm uses its own `base_link`. The recording contains no transform between the bases. To compute a distance between tools, first transform both positions into one calibrated frame. Keep the bases fixed during collection.
 
-第 k 帧对应 k/30 秒，每路视频为 H.264、yuv420p、恒定 30 fps、无音轨。按解码图像等比缩放到宽 640，高度按 4:3、16:9、16:10、16:13 分别取 480、360、400、520。其他宽高比会报错。
+## End-effector frame
 
-## LeRobot v3.0
-
-每个布局使用 `top`、`left_wrist`、`right_wrist` 的非空子集，每集每路一个视频。帧表位于 `data/`，其中 `timestamp = frame_index / 30`。每个 episode 的末帧也保留。指令由 `task_index` 关联 `meta/tasks.parquet`，片段 ID 存入 `meta/episodes/` 的 `episode_id` 列。
-
-`observation.state` 是 26 维 float32，依次为左 EEF（12）、左夹爪（1）、右 EEF（12）、右夹爪（1）。数据集只提供实测状态，动作由下游构造。
-
-## 末端位姿 `pose`
+Every end-effector (EEF) pose is a 12-value vector.
 
 ```text
-pose = [x, y, z, R00, R10, R20, R01, R11, R21, R02, R12, R22]
+[x, y, z, R00, R10, R20, R01, R11, R21, R02, R12, R22]
 ```
 
-- 平移单位米；旋转矩阵**按列展平**；含义是 `p_base = R @ p_eef + t`。
-- 参考系是**各臂自己的基座** `base_link`。两臂各算各的，数据里不存两臂之间的外参。采集期间不要移动基座。
+The [model](../models/rebot_rs.xml) places `gripper_mount` at the center of the mounting face, 9 mm along link6 +Z. The origin stays fixed as the fingers open. The axes follow the CAD convention.
 
-### 末端坐标系
-
-原点在夹爪安装面中心（模型里的 `gripper_mount`，相对 `link6` 平移 `[0, 0, 0.009] m`）。它不随夹爪开合或更换指尖而变。
-
-| EEF 轴 | 在 `link6` 中的方向 | 含义 |
+| Tool axis | Direction in link6 | Meaning |
 | --- | --- | --- |
-| +X | +Z | 接近方向：从安装面指向夹爪工作端 |
-| +Z | +X | 掌背方向 |
-| +Y | −Y | 由 +Z × +X 确定 |
+| +X | +Z | Approach, from the mount toward the working end |
+| +Y | −Y | Completes the right-handed frame |
+| +Z | +X | Back of the palm |
 
 ```text
 T_link6_from_eef = [[0,  0, 1, 0    ],
@@ -53,12 +41,57 @@ T_link6_from_eef = [[0,  0, 1, 0    ],
                     [0,  0, 0, 1    ]]
 ```
 
-采集、`rebot ee`、`rebot policy`、3D 操作柄都用这同一个定义。它来自 CAD 模型，未经实物标定。
+Recording, policy control and the default EE viewer use this nominal frame. A custom `ee --tcp-offset` changes the point controlled for that EE session. It does not redefine recorded poses.
 
-## 夹爪 `openness`
+### Gripper openness
 
-```text
-openness = clip((电机 7 实测角 − 闭合零位) / radians(record_gripper_open_deg), 0, 1)
-```
+Subtract the calibrated closed reading from the measured motor 7 angle, divide by the [full-open travel](data.md#gripper-scaling) in the same units and clip to [0, 1]. Zero means closed. One means fully open. Contact that prevents closure remains visible in the recorded state. The ratio measures motor travel, so converting it to fingertip spacing requires a separate model.
 
-0 = 闭合，1 = 张开。取实测位置：夹住物体合不拢时，记录的就是合不拢的开度。线性比例，没有换算成指尖间距。
+## Synchronization
+
+The source clocks are mapped to the controller host's monotonic clock. Devices run independently without a shared hardware trigger.
+
+| Input | Sample timestamp | Value at an output frame |
+| --- | --- | --- |
+| Each arm's EEF | Latest receive time among J1–J6 | Linear interpolation of position and spherical linear interpolation (SLERP) of rotation |
+| Each gripper | Motor 7 receive time | Linear interpolation of openness |
+| Each RGB view | Capture timestamp derived from the media stream | Closest frame, choosing the earlier one on a tie |
+
+[Finalization](../rebot/data/synchronous.py) starts frame 0 at the latest first sample across all streams and ends at or before the earliest last sample. Frame `k` is at `k / 30` seconds relative to that origin, rounded to nanoseconds for cutting. A source image can be reused.
+
+Synchronization fails if fewer than two frame times overlap, if interpolation would cross a state gap over 500 ms, or if the nearest image is more than 250 ms away. These rules apply to saved data. [Live observations](policy-link.md#observations) use the latest available samples.
+
+### Video sizes
+
+Each camera produces H.264 video in yuv420p at a constant 30 fps without audio. The decoded aspect ratio selects the output size. Unsupported ratios fail validation.
+
+| Source ratio | 4:3 | 16:9 | 16:10 | 16:13 | 53:30 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Output pixels | 640×480 | 640×360 | 640×400 | 640×520 | 848×480 |
+
+## Files on disk
+
+### Continuous recordings
+
+A completed `collect` or `policy --record` run publishes one directory at `<dataset>/recordings/<id>/` by rename. Incomplete work stays under `.pending/`.
+
+| File | Contents |
+| --- | --- |
+| `recording.json` | Frame count, source camera names and instruction |
+| `frames.parquet` | One `observation.state` and `task` string per synchronized frame |
+| `<camera>.mp4` | Synchronized images for one source view |
+| `debug/` | [Policy diagnostics](policy.md#inspect-a-recorded-run) only. Excluded from episode export |
+
+### LeRobot v3.0 layouts
+
+Each combination of views and export sizes gets a dataset. Names follow `top`, `left_wrist`, `right_wrist` order with missing views omitted. Equal sizes appear once. Mixed sizes appear in matching camera order.
+
+| Path inside a layout | Lookup |
+| --- | --- |
+| `meta/info.json` | Feature definitions, fps, counts and file path templates |
+| `meta/episodes/` | The plan's stable `episode_id`, numeric `episode_index`, length and file references |
+| `data/` | State, `timestamp`, `frame_index`, `episode_index`, global `index` and `task_index` |
+| `meta/tasks.parquet` | Instruction text by `task_index` |
+| `videos/observation.images.<camera>/` | One file per episode for the named camera |
+
+The final measured frame is retained. The export has no action column. [contract.py](../rebot/data/contract.py) implements the [LOOM-data export contract at feba93d](https://github.com/BotRunner64/LOOM-data/blob/feba93d4df58c3fbbd2ba51a55617c3459c07ade/docs/contract/export-contract.md) locally. No separate LOOM installation is needed.

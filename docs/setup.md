@@ -1,82 +1,125 @@
-# 硬件绑定与标定
+# Set up a workstation
 
-目标：告诉程序“哪块 CAN 适配器、哪七个电机是左臂”，以及“参考姿态下每个电机的角度是多少”。主手同理。
+[Project home](../README.md) · [Physical controls](control.md) · [Camera recording](data.md)
 
-## 从臂 reBot Arm RS
+A **binding** identifies the device on each side. A **reference** records the readings at the model's zero pose. If the wrong arm moves in the viewer, check the binding first. If the correct arm appears at the wrong angle, check the reference.
 
-每臂一块独立的 USB-CAN 适配器（两臂电机 ID 相同，不能并到一条总线）。每臂 7 个电机：ID 1–6 为 J1–J6，ID 7 为夹爪；主机 ID `0xFD`，1 Mbps。
+## Installation
+
+Use a Linux checkout with SocketCAN for followers and serial access for leaders. Run these commands from the repository root. Skip environment creation if you followed the [simulation example](../README.md#try-a-1-cm-move-in-simulation).
 
 ```bash
-rebot arm scan                 # 自动把 CAN 口配置为 1 Mbps 并扫描 ID 1–7
-rebot arm bind left can0       # 以实物为准核对左右，接口编号不代表左右
+conda create -n rebot_control python=3.11
+conda activate rebot_control
+python -m pip install -e '.[ee,data,policy]' -e ./policy_link
+rebot --help
+```
+
+| Task | Python installation |
+| --- | --- |
+| Bind devices, guide, home, teleoperate or measure tracking delay | Base package, `python -m pip install -e .` |
+| Solve end-effector poses | Add `ee` for Mink and quadprog |
+| Record or export video | Add `data` for PyAV |
+| Run a policy | Install `ee`, `policy` and the separate `./policy_link` package. Include `data` for `--record` |
+
+### Cameras
+
+Camera workers use GStreamer through `/usr/bin/python3`. For Ubuntu, install the system packages and preview the devices before recording or running a policy.
+
+```bash
+sudo apt install python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base \
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav
+rebot cameras
+```
+
+To check specific devices, run `rebot cameras --cameras 4 0 2`. Match each image to its physical view. Stop the preview before another program opens the cameras.
+
+## Bind the followers
+
+Use a separate USB-CAN adapter for each arm. Both arms use IDs 1–6 for the joints and 7 for the gripper. Scanning can run `sudo ip link` to bring interfaces up at 1 Mbps. The `arm` subcommands query motors without enabling them or changing hardware zero.
+
+```bash
+rebot arm scan
+```
+
+Expect seven distinct motor UIDs on each bus. Identify the physical side of each adapter before binding. All channel names and serial ports below are examples. For a single arm, run only the lines for its side.
+
+```bash
+rebot arm bind left can0
 rebot arm bind right can1
 ```
 
-`scan` 需要时会用 `sudo ip link` 配置接口（只有这三条网络命令提权）。重启或重新插拔适配器后再跑一次 `scan` 即可。
+The binding records the seven UIDs and the adapter's USB path when available. Run `scan` again after reconnecting or rebooting. If you moved the adapter to a new port or replaced hardware, verify the identities before [replacing a binding](#when-hardware-changes).
 
-绑定记录适配器的 USB 路径和 7 个电机的 UID。之后接口编号变了也能找到；**换 USB 口、换适配器或换机械臂需要重新绑定**（加 `--replace`，旧标定同时清除）。
+## Set the follower reference
 
-把机械臂摆到参考姿态（与主手参考姿态对应，夹爪闭合），托稳不动：
+Finish the manufacturer's [RS hardware setup](https://wiki.seeedstudio.com/cn/rebot_b601_rs_getting_started/) first. To see the model reference, run `rebot ee` without any target or starting angles. The simulation starts with J1–J6 at zero. Close the simulation with **Stop & hold**.
+
+Support the physical arm in the corresponding reference pose, close the gripper and hold it still. Each calibration starts sampling immediately. The controller takes the median of ten readings and rejects a spread above 2° on any sampled motor.
 
 ```bash
 rebot arm calibrate left
 rebot arm calibrate right
-rebot arm read left --watch    # 查看原始角度和相对参考的角度（度）
+rebot arm read left
+rebot arm read right
 ```
 
-- 标定读取 10 组角度，任一电机抖动超过 2° 会拒绝保存。重新标定加 `--replace`。
-- 只修正夹爪闭合位置：`rebot arm calibrate right --gripper-only --replace`（夹爪完全闭合并静止）。
-- 这是**软件零位**，只写本机配置，不改电机硬件零位。出厂零位未设置的机械臂需先按 [RS 快速入门](https://wiki.seeedstudio.com/cn/rebot_b601_rs_getting_started/) 完成。
+The `raw` line shows motor angles in degrees. At the reference, the seven values on the `relative` line should be near zero. Use `rebot arm read left --watch` for continuous readings.
 
-这些命令只读：不使能、不卸力、不运动、不写电机参数。
+With both arms calibrated, run `rebot mirror`. It reads both followers without changing motor state. Compare the physical side, joint pose and gripper opening with the display. The viewer can clip angles at model limits, so investigate any clipping with `arm read` before enabling motion.
 
-## 主手 Star Arm
+## Bind and check the leaders
+
+Skip this section for follower-only operation. The scan probes servo IDs 0–7 on CH340/CH341 ports. Binding requires IDs 0–6 and prefers a stable `/dev/serial/by-path/` name.
 
 ```bash
-rebot leader scan                       # 扫描 CH340/CH341 串口上的舵机 ID 0–7
+rebot leader scan
 rebot leader bind left /dev/ttyUSB0
 rebot leader bind right /dev/ttyUSB1
-rebot leader calibrate left             # 摆到参考姿态，手柄闭合
+```
+
+Put each leader in the pose corresponding to its follower's reference. Close the handle and hold still during capture.
+
+```bash
+rebot leader calibrate left
 rebot leader calibrate right
 ```
 
-- 绑定保存 `/dev/serial/by-path/...` 稳定路径；换 USB 口需重新绑定。
-- 只修正手柄闭合位置：`rebot leader calibrate left --gripper-only --replace`。
-- 预览主手姿态：`rebot leader view`；用主手驱动虚拟 reBot：`rebot leader view --target rebot`。
-  `--mode hover` 时双臂静止且手柄闭合会锁住主手，张开任一手柄解锁。
+**Support both leaders before opening a viewer.** Both modes release leader torque at startup. Neither connects to a physical follower.
 
-## 检查标定是否正确
+| Command | What to check |
+| --- | --- |
+| `rebot leader view` | Both leader models follow the correct physical side |
+| `rebot leader view --target rebot` | Each leader drives the expected virtual follower and gripper |
+| `rebot leader view --mode hover` | Both leaders hold after settling with handles closed. Opening either handle releases both, as does exit |
 
-```bash
-rebot mirror
-```
+Use **Close viewer** or **Ctrl-C** to finish. Before [teleoperation](control.md#teleoperation), align each leader with its follower again. The preview uses model limits and a linear finger display. It cannot verify the physical tracking error or available clearance.
 
-浏览器里的双臂应与实物姿态一致。只读，不改变电机状态；实体臂需处于可拖动状态。
+## When hardware changes
 
-## 配置文件
+| Change | What to do |
+| --- | --- |
+| USB port, adapter or arm changed | Scan, verify the physical side, then repeat the relevant `bind` command with `--replace`. This removes the previous reference for that side. Calibrate again |
+| Entire reference is wrong | Repeat the relevant `calibrate` command with `--replace` at the correct pose |
+| Only the follower closure is wrong | Close the gripper and run `rebot arm calibrate right --gripper-only --replace` for the right side |
+| Only the leader closure is wrong | Close the handle and run `rebot leader calibrate left --gripper-only --replace` for the left side |
 
-| 文件 | 内容 | 谁写 |
-| --- | --- | --- |
-| `config/arm.local.yaml` | 从臂绑定与 `reference_rad` | `rebot arm` |
-| `config/leader.local.yaml` | 主手绑定与 `reference_deg` | `rebot leader` |
-| `config/control.yaml` | 控制参数与安全阈值 | 手工编辑 |
-| `config/gravity.left.local.yaml`、`config/gravity.right.local.yaml` | 对应臂的重力补偿标定 | 从 `rebot identify` 的结果目录复制 `calibration.yaml` |
-| `config/gripper.yaml` | 夹爪增益、力矩上限、闭合预压 | 手工编辑 |
+Both closure-only commands preserve J1–J6 and require an existing full calibration. Recheck the result with the corresponding viewer.
 
-`*.local.yaml` 不进 Git。所有命令都可用 `--config` 指定其他绑定文件。
+### Configuration files
 
-## 常见故障
+The setup commands write `config/arm.local.yaml` (radians) and `config/leader.local.yaml` (degrees). Git ignores `*.local.yaml`. To use a different file, put the option before the setup subcommand, for example `rebot arm --config config/bench.local.yaml read left`.
 
-**`scan` 显示 `IDs []`**
+[Control settings](../config/control.yaml) and [gripper settings](../config/gripper.yaml) are shared defaults. Optional [gravity profiles](diagnostics.md#use-a-profile) are specific to one side, its UIDs, its six joint references and the original dynamics model. Rebinding does not remove stale gravity files.
 
-1. 收到 0 帧：检查机械臂 48V 电源、CAN 线、终端电阻。USB-CAN 接上不代表电机有电。
-2. 有流量但没有匹配回复：检查电机 ID 和协议配置。
-3. 接口是 UP、没有错误计数，但就是收不到回复：退出其他控制程序，**拔插电脑端的 USB-CAN**（不要带电插拔电机线束），再 `rebot arm scan`。本机遇到过这种情况，重新拔插即恢复；原因未确定。
+## Troubleshooting
 
-**`Bound CAN adapter is missing or ambiguous`**：适配器换了 USB 口或没插好。插回原口，或重新 `bind --replace`。
-
-**`motor UIDs or online IDs changed`**：线接到了另一只臂，或有电机掉线。先 `rebot arm scan` 看在线 ID。
-
-**`motors must already be in MIT mode`**：程序不会自动切换电机模式或失能。用厂商工具把电机设为 MIT 模式。
-
-**`Follower pose is outside the joint limits`**：当前姿态超出限位，多半是软件零位不对或姿态离谱。报错里有每个关节的角度，核对后调整姿态或重新标定。
+| Observation | Next check |
+| --- | --- |
+| `IDs []` and zero received frames | Check arm power, CAN wiring, common ground and termination. The adapter can have USB power while the motors are off |
+| CAN traffic but no matching replies | Check IDs and the RobStride private CAN protocol. Close competing programs and rescan with `rebot arm scan --channel can0` |
+| `Bound CAN adapter is missing or ambiguous` | Compare the USB path with the original port and reconnect the correct adapter |
+| `motor UIDs or online IDs changed` | Compare all seven IDs and UIDs with the intended arm. Look for a swapped cable or missing motor before rebinding |
+| No leader port found | Try `rebot leader scan --port /dev/ttyUSB0` with the actual port and check serial access |
+| `motors must already be in MIT mode` | Check mode with the vendor tool. The controller requires MIT mode at startup |
+| Pose outside limits | Compare raw, reference and relative angles against the [joint ranges](control.md#joint-and-tracking-limits). Check the physical pose and reference before retrying |

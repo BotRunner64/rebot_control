@@ -1,98 +1,103 @@
-# 数据流程
+# Turn a recording into episodes
 
-采集后在浏览器里切分、标注并导出。
+[Project home](../README.md) · [Camera setup](setup.md#cameras) · [File format](data-format.md)
 
-```text
-rebot collect   连续录制遥操作并同步到 30 fps   →  datasets/cup/recordings/
-rebot process   回放、切分并导出 LeRobot v3.0   →  datasets/cup_loom/<布局>/
-```
+Record several attempts at the same task in one take. Later, use the video to keep the attempts you want and remove the resets. One **recording** can produce many **episodes**. The editor applies one instruction to all clips from a recording, so start another take when the task changes.
 
-采集时不用管 episode 边界和任务描述，录完再标。本机的 `datasets/` 是指向数据盘 `/mnt/data/rebot_data` 的软链接。
+| Stage | Example path | What it contains |
+| --- | --- | --- |
+| Record | `datasets/cup/recordings/<id>/` | Continuous measured state and synchronized videos |
+| Review | `datasets/cup_loom.plan.json` | Editable clip boundaries, camera names and instructions |
+| Export | `datasets/cup_loom/` | One LeRobot v3.0 dataset per camera layout and a copy of the plan |
 
-文件结构、坐标系和时间戳的精确定义见 [数据格式](data-format.md)。
+These are example paths relative to the current directory. Choose a writable disk with room for recording, synchronization and export. Install the [data extra and system GStreamer packages](setup.md#installation).
 
-## 系统依赖
+## Record a take
 
-在 Python 3.11 或更高版本的 rebot_control 环境安装 `pip install -e '.[data]'`。相机采集和浏览器预览使用系统 Python 的 GStreamer。Ubuntu 系统包安装命令如下。
-
-```bash
-sudo apt install python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base \
-  gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav
-```
-
-先用 `rebot cameras` 确认相机能出画面。
-
-## 1. 采集 `rebot collect`
-
-一条命令同时跑遥操作和录制。固定双臂 + 双夹爪，一至三路相机。
+**This moves both followers and both grippers.** Review [teleoperation](control.md#teleoperation) and [how to stop](control.md#stopping-and-releasing), support the leaders and align each pair. Preview the cameras first with `rebot cameras`, then close the preview. The example assumes camera 4 looks down at the table and camera 0 is on the left wrist. Substitute your device paths.
 
 ```bash
-rebot collect --dataset datasets/cup                    # 自动发现相机，之后再标注
-rebot collect --dataset datasets/cup --camera-viewer    # 同时在浏览器看画面
-rebot collect --dataset datasets/cup \
-  --instruction 'pick up the cup' \
-  --camera top=/dev/video0 --camera left_wrist=/dev/video2 --camera right_wrist=/dev/video4
+rebot collect --dataset datasets/cup --camera-viewer \
+  --camera top=/dev/video4 --camera left_wrist=/dev/video0 \
+  --instruction "Pick up the cup"
 ```
 
-- 按 `空格` / `Esc` / `Q` / `Ctrl-C` 结束。之后程序还要封装和校验视频，**看到 `Saved episode ...` 才算保存成功**，别急着杀进程。
-- 再次运行会往同一数据集追加一段，不覆盖。
-- 不传 `--camera` 时相机命名为 `camera_0`、`camera_1`…（按本次枚举顺序）；不传 `--instruction` 时写入 `__pending__`。两者都可以在 `rebot process` 里补。
-- 想让相机名稳定对应物理设备，用 `--camera top=/dev/v4l/by-id/...`。同一数据集里同名相机应是同一个视角。
-- `--camera-viewer` 的预览是尽力而为的（640 px、10 FPS，会丢帧），关掉它不影响录制。
-- `--record-gripper-open-deg`：夹爪物理全开对应的电机角度（默认 270），用于把记录的开合度归一化到 0–1。它和控制行程 `--gripper-open-deg` 是两回事。
-- 其余遥操作参数与 `rebot teleop` 相同。
+1. Pause at the reset pose, perform the task and return to the same pose between attempts. Leave both arms still for a moment on each return. This helps the editor suggest cuts.
+2. Press **Q**, **Space**, **Esc** or **Ctrl-C** in the terminal to stop. Check for [motor hold confirmation](control.md#stopping-and-releasing). Closing the preview only closes the view.
+3. Wait for **Saved episode**. Although the message says “episode”, the path identifies the entire take. Another run appends a new take. The optional `--episode-id` must be unique.
 
-**录制内容**为双臂实测末端位姿、夹爪开度和各路 RGB 视频。停止采集后，程序在所有流的共同时间段内生成 30 fps 同步帧。四路 state 和每路视频的第 k 帧对应同一时刻。
+The optional viewer shows up to 640 px at 10 fps and can drop preview frames. The saved videos and states share a 30 fps timeline. If recording or synchronization fails, inspect `datasets/cup/.pending/<id>/`. The editor reads only finalized recordings.
 
-**失败时**：相机出错、写盘出错、电机故障等都会让这次录制失败，数据留在 `<dataset>/.pending/` 供排查，不会混进正式数据。机械臂照常停止并保持。
+### Cameras and labels
 
-## 2. 切分与标注 `rebot process`
+Supply one to three distinct devices. Use stable device paths such as entries under `/dev/v4l/by-id/` when available. Without `--camera`, collection tries all detected devices. Unnamed inputs become `camera_0`, `camera_1` and so on in enumeration order.
 
-本地网页，不连接机械臂和相机。原始数据只读。
+**Keep a source name tied to the same view across takes.** The editor maps each source name once for the entire plan. If enumeration swaps the wrists between runs, renaming `camera_0` changes every recording that uses it. Use explicit names when collecting repeated takes.
+
+You can omit `--instruction` and fill it in later. The placeholder `__pending__` blocks export.
+
+### Gripper scaling
+
+| Option on `collect` | Meaning | Default |
+| --- | --- | --- |
+| `--gripper-open-deg` | Maximum motor angle commanded from the handle | 270° |
+| `--record-gripper-open-deg` | Measured motor travel represented by openness 1 | 270° |
+
+For example, if commanded travel is capped at 180° and physical full opening is 270°, a measured 180° is recorded as 0.667. Use the physical scale again in [policy control](policy.md#start-a-rollout).
+
+## Review and cut
+
+This step is offline. It leaves the source recordings unchanged. Choose a new output directory outside the source tree. Neither directory may contain the other.
 
 ```bash
 rebot process --dataset datasets/cup --output datasets/cup_loom
 ```
 
-打开终端打印的 `http://127.0.0.1:8090`（`--port` 可改）：
+Open the printed loopback URL (default `http://127.0.0.1:8090`, configurable with `--port`). Select a take, then check the proposed cuts against the video.
 
-1. 顶部填 **Instruction**；点击画面角落，将相机名映射到实际视角 `top`、`left_wrist`、`right_wrist`。每段录制内同一视角只能出现一次。
-2. 回放检查时间轴。蓝色是保留的片段，阴影是排除的部分（回位、调整等）。
-   - 选中一段，拖它的边缘只修剪这一段：往里拖，空出来的部分变成排除区；往外拖，到相邻片段为止。
-   - 两段紧挨着时，按住 `Shift` 拖边缘是移动两段之间的切点（两段一起变）。
-   - 选中一段点 **Exclude** 整段排除；选中阴影点 **Include** 把它变成一段。
-3. 点 **Export**。
+1. Fill in **Instruction** for the recording. Edit the name on each video to match `top`, `left_wrist` or `right_wrist`. Each view may appear only once in a take.
+2. Review the blue clips and shaded gaps. Drag an edge to trim a clip. **Shift**-drag a shared boundary to adjust both neighboring clips together.
+3. Select a clip and choose **Exclude** to drop it. Select a gap and choose **Include** to recover it. Use **S** or double-click the timeline to split a clip.
+4. Check the first and last frames of each attempt and choose **Export**. Each retained interval includes its start and excludes its end. Keep at least two synchronized frames per clip.
 
-快捷键：`空格` 播放，`←/→` 逐帧，双击或 `S` 切分，`Ctrl/⌘+Z` 撤销，`Ctrl/⌘+滚轮` 缩放时间轴。编辑自动保存。
+**Space** toggles playback. **←** and **→** step through frames. Use **Ctrl/⌘+Z** to undo and **Ctrl/⌘+wheel** to zoom. Edits save automatically beside the output. The disposable preview cache lives in `.rebot-preview/` beside the plan.
 
-**自动初切**：第一次打开时自动切一次。规则是找“双臂都回到起始姿态附近（10 cm、20° 以内）并静止 0.8 秒以上”的时刻，把它当作一次复位，复位之间的运动算一个 episode。这只是初稿——任务本身在起始位置附近停顿也会被误切——请对着视频确认。之后刷新不会重新自动切。
+### How the first cuts are chosen
 
-**草稿**：保存在输出目录旁的 `cup_loom.plan.json`（`--plan` 可指定）。有草稿后可以不开网页直接导出：
+On the first review of a take, the [reset detector](../rebot/data/reset_detection.py) looks for a sustained still pose beginning within the first 30 seconds. It searches for returns where both arms are within 10 cm and 20° of their respective references and stay still for at least 0.8 seconds. It also trims an estimate of the return motion.
+
+A task pause near the reference can split an attempt. A slow return can leave reset frames in a clip. Review both edges. Once the draft records the automatic pass, reopening it preserves your edits.
+
+## Export again from the saved plan
+
+Keep the plan outside both source and output directories. It records the resolved source path. Reuse the same source and choose a new output name. Existing exports are protected against overwrites.
 
 ```bash
 rebot process --dataset datasets/cup --output datasets/cup_loom_v2 \
   --plan datasets/cup_loom.plan.json --export
 ```
 
-规则：
+Omit `--export` to reopen the same plan for editing. Each successful export includes `processing.json`, a snapshot of the plan used for that export.
 
-- 输出目录必须不存在。改了标注就换一个新的输出路径。
-- 导出前所有片段都要有非空、非 `__pending__` 的 instruction。
-- 片段保留帧时刻落在 `[start, end)` 内的所有同步帧，至少两帧。新 episode 从第 0 帧开始计时。
-- 回放用的低分辨率预览缓存在草稿旁的 `.rebot-preview/`，可以随时删。
+## Check the first episode
 
-## 读取导出结果
-
-输出根目录下，每个相机布局对应一个完整的 LeRobot v3.0 数据集。例如，三路 4:3 相机的目录为 `datasets/cup_loom/top+left_wrist+right_wrist_640x480/`。稳定的 `episode_id` 对应草稿里的片段 ID。`processing.json` 在各布局的上一级，保存本次导出使用的标注。
+Pass the layout directory containing `meta/info.json` to the reader. The following example locates the first layout in the original export and works with any supported set of views.
 
 ```python
 from pathlib import Path
 from rebot.data.contract import Dataset
 
-dataset = Dataset(Path("datasets/cup_loom/top+left_wrist+right_wrist_640x480"))
+root = Path("datasets/cup_loom")
+layout = sorted(root.glob("*/meta/info.json"))[0].parent.parent
+dataset = Dataset(layout)
 episode = dataset.episodes[0]
 state, instructions = dataset.frames(episode)
-video_path, first_frame = dataset.video(episode, "top")
+video, first_frame = dataset.video(episode, dataset.cameras[0])
+
+assert state.shape == (episode["length"], 26)
+assert len(instructions) == len(state) and video.is_file()
+print(layout.name, episode["episode_id"], state.shape, instructions[0])
+print(video, first_frame)
 ```
 
-每帧含 26 维 `observation.state` 和一条任务指令。训练时需要的动作由下游从同一 episode 的 state 构造。
+For two 4:3 views named `top` and `left_wrist`, the layout is `top+left_wrist_640x480`. Check that the first instruction describes the episode. The [26 state values](data-format.md#state-layout) describe measured motion. Downstream training code constructs actions from future states in the same episode.

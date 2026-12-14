@@ -1,80 +1,119 @@
-# 策略链路协议（rebot-policy-link/1）
+# Policy link protocol
 
-`rebot policy`（控制端）与策略服务之间的消息格式。它与具体策略无关：**观测是各路数据流最近的几行，动作是策略预测的 state 流未来几行**，位姿、开度、单位和坐标的定义见[数据格式](data-format.md)。模型输入名、图像尺寸、动作步数和频率由策略仓库自己的适配层处理，不出现在控制端。
+[Project home](../README.md) · [Run a policy](policy.md) · [Pose convention](data-format.md#end-effector-frame)
 
-实现是 `policy_link/rebot_policy_link.py`：一个只依赖 `msgpack` 和 `websockets` 的单文件包，含客户端、服务端外壳、校验函数和 mock 策略。
+`rebot-policy-link/1` carries timestamped tables over WebSocket. The controller sends recent measurements. The server returns future **absolute** measurements it wants the controller to track. Keep model-specific resizing, normalization and relative action conversion on the server.
+
+The [standalone package](../policy_link/rebot_policy_link.py) depends on MessagePack and WebSockets. Install it in each environment that uses the Python implementation.
 
 ```bash
-pip install -e ./policy_link                 # 控制端（本仓库环境）
-
-uv build policy_link --wheel --out-dir /path/to/wheels          # 策略仓库：装 wheel
-uv pip install --python /path/to/policy-env/bin/python --no-deps /path/to/wheels/rebot_policy_link-0.1.0-py3-none-any.whl
+python -m pip install -e ./policy_link
 ```
 
-## 传输
+For a separate server machine, build a wheel with `python -m pip wheel --no-deps ./policy_link -w dist`, transfer the wheel and install it with the server's Python interpreter.
 
-WebSocket 二进制帧，内容为普通 MessagePack（不使用 NumPy 扩展，任何语言都能实现）。连接建立后服务端先发元数据，之后每收到一条观测回一条动作；控制端同一时刻最多一个请求在途。服务端发来的文本帧表示出错，内容为错误信息，随后关闭连接。
+## Exchange
 
-## 元数据（服务端 → 控制端）
+Each binary frame contains one plain MessagePack map. Use native lists, numbers and binary JPEG bytes. The implementation needs no NumPy extensions.
+
+1. The server sends metadata immediately after connection.
+2. The controller sends one observation. The server sends one action reply. Repeat with at most one request outstanding.
+3. The Python server serializes inference across connections. On an inference or validation error it sends a text frame with the error and closes the connection.
+
+### Metadata
+
+```json
+{
+  "protocol": "rebot-policy-link/1",
+  "state": ["left_eef", "right_eef", "left_gripper", "right_gripper"],
+  "rgb": ["top", "left_wrist", "right_wrist"],
+  "mock": false,
+  "rtc_prefix_steps": 3
+}
+```
+
+`state` and `rgb` list required input streams. Use unique names containing lowercase letters, digits or underscores. The physical controller supports the four state streams above and requires exactly the advertised camera set. It rejects mock servers and requires a positive integer `rtc_prefix_steps` from a live server. The generic metadata validator alone does not enforce that last requirement.
+
+## Observations
+
+| Field | Meaning |
+| --- | --- |
+| `timestamp_ns` | Reference time in integer nanoseconds on the controller's monotonic clock |
+| `instruction` | Nonempty task string |
+| `state` | Map of stream names to pose or openness tables |
+| `rgb` | Map of camera names to JPEG tables |
+| `action_prefix` | Omitted on the first request. Later requests carry committed targets in the action reply format |
+
+Each table has exactly two equal-length, nonempty lists. Observations allow nondecreasing times. The current client sends the latest row of each stream.
+
+| Name | Time column | Value column and row |
+| --- | --- | --- |
+| `left_eef`, `right_eef` | `timestamp_ns` | `pose` holds 12 finite numbers per row, XYZ in meters followed by a column-major rotation in that arm's base |
+| `left_gripper`, `right_gripper` | `timestamp_ns` | `openness` holds one number per row, from 0 closed to 1 open |
+| Each camera | `timestamp_ns` | `jpeg` holds one nonempty byte string per row |
+
+The live client assigns both state tables on each side the earliest receive time in that arm's feedback batch. The earlier of the two arm times becomes the observation reference. Each camera keeps its own sample time. Capture fits images within 640×480 and encodes JPEG at quality 85. The controller forwards the bytes. [Saved recordings](data-format.md#synchronization) have different timing rules.
+
+### Committed action prefix
+
+For a declared length `d`, the client samples the active chunk at the start of each of the next `d` control intervals. It stamps those targets with the corresponding interval ends. All four streams must cover the commitment. At 30 Hz the exact deadlines are given by `link.future_timestamps(t, d, 30)`.
+
+On the server, validate the prefix separately with `link.validate_actions`, then check the four stream names, declared length and expected timestamps. Condition inference on these absolute targets, converting to model coordinates as needed. Return a full chunk on the new observation's time grid. [The switch example](policy.md#when-the-next-prediction-takes-time) shows why the first few rows may never be selected.
+
+## Action replies
+
+A reply contains a `state` map with all four state tables. Each time column must increase strictly and begin after the observation. Use the controller's reference time, including when inference runs on a different host. For 50 rows at 30 Hz, zero-based row `k` is due at the following time.
 
 ```text
-{"protocol": "rebot-policy-link/1",
- "state": ["left_eef", "right_eef", "left_gripper", "right_gripper"],
- "rgb":   ["top", "left_wrist", "right_wrist"],
- "mock":  false, "rtc_prefix_steps": 3}
+deadline_ns = timestamp_ns + (k + 1) * 1_000_000_000 // 30
 ```
 
-`state` 和 `rgb` 是该策略在每条观测中需要的流。`rebot policy` 的 `--camera NAME=DEVICE` 必须恰好提供 `rgb` 列出的相机。`mock` 为真的服务会被 `rebot policy` 拒绝。实机策略必须声明正整数 `rtc_prefix_steps`，指定每次重规划承诺的动作步数。
+The [client](../rebot/policy/client.py) checks finite values and proper rotations, clips openness to [0, 1] and rejects a chunk that is stale, out of order or too short. The earliest stream end must exceed both acceptance time and the scheduled replan time. Leave room for the next prefix as well.
 
-## 观测（控制端 → 服务端）
+At every tick the client selects the first deadline **strictly later** than now in each stream. It does not interpolate. Coarse spacing repeats a target for multiple ticks and can produce larger jumps.
 
-```text
-{"timestamp_ns": 1234567890123,
- "instruction": "pick up the cup",
- "state": {
-   "left_eef":      {"timestamp_ns": [...], "pose": [[x, y, z, R00, R10, R20, R01, R11, R21, R02, R12, R22]]},
-   "right_eef":     {"timestamp_ns": [...], "pose": [[...]]},
-   "left_gripper":  {"timestamp_ns": [...], "openness": [0.5]},
-   "right_gripper": {"timestamp_ns": [...], "openness": [0.5]}},
- "rgb": {
-   "top":        {"timestamp_ns": [...], "jpeg": [<bytes>]},
-   "left_wrist": {...}, "right_wrist": {...}}}
-```
+## Test messages offline
 
-- 每路流是一张带采集时间的小表：EEF 为 `timestamp_ns` + `pose`（12 个 float64，米，旋转按列展平，各臂自己的基座系），夹爪为 `timestamp_ns` + `openness`（0 闭合，1 张开）。相机流用 `jpeg` 列携带单帧字节，供策略直接解码。
-- 每路流的行按时间非递减排列，最后一行最新。格式允许多行以便将来传历史；当前控制端每路只发最新一行，策略端取最后一行。
-- 时间戳是控制端主机单调时钟的纳秒，各流保留自己的采集时刻，不对齐、不插值。顶层 `timestamp_ns` 是本次观测的参考时刻（两臂反馈时刻中较早的一个）。
-- 图像是采集子进程输出的 JPEG 原样转发，目前最长边不超过 640 像素、质量 85，控制端不解码也不缩放。
-
-RTC 重规划请求增加可选字段 `action_prefix`，结构与下方动作回复相同。每路包含恰好 `rtc_prefix_steps` 个绝对目标，时间戳为当前观测后第 1 至第 d 个 30 Hz 控制时刻。首块省略该字段。
-
-## 动作（服务端 → 控制端）
-
-```text
-{"state": {
-   "left_eef":      {"timestamp_ns": [t1, t2, ...], "pose": [[...], [...], ...]},
-   "right_eef":     {...},
-   "left_gripper":  {"timestamp_ns": [t1, t2, ...], "openness": [...]},
-   "right_gripper": {...}}}
-```
-
-动作与观测的 state 流同构，含义是“这些流在未来时刻应处于的状态”，时间戳使用控制端时钟（由观测的参考时刻推算），必须严格递增且晚于参考时刻。行数和间隔由策略决定。当前 pi05 适配层返回 50 行，第 k 行为参考时刻后 (k+1)/30 秒。
-
-控制端要求回复恰好包含上面四路流，并在本地做与策略无关的检查：数值有限、旋转为正常旋转矩阵、夹爪裁剪到 `[0,1]`、动作块未过期且覆盖到下一次重规划之后。执行时每路流取“时间戳晚于当前时刻的第一行”作为目标，不插值；因此目标间隔明显大于 1/30 秒的策略会产生阶跃目标，应在策略端自行加密。
-
-## 接入一个新策略
-
-在策略仓库里写一个 `infer(observation) -> reply` 函数并交给外壳：
+Run this example after installing the controller and protocol package. It creates one valid observation, passes it through the binary codec and a mock hold policy, and checks the returned timeline. It opens no sockets or devices.
 
 ```python
+from io import BytesIO
+from PIL import Image
 import rebot_policy_link as link
 
-def infer(observation):
-    ...  # 取各流最后一行、解码 JPEG、推理
-    times = link.future_timestamps(observation["timestamp_ns"], count=50, hz=30)
-    return {"state": {"left_eef": {"timestamp_ns": times, "pose": poses}, ...}}
+t = 1_000_000_000
+pose = [0.3, 0.0, 0.4, 1, 0, 0, 0, 1, 0, 0, 0, 1]
+image = BytesIO()
+Image.new("RGB", (16, 16)).save(image, format="JPEG")
+meta = link.metadata(rgb=["top"], mock=True)
+state = {}
+for side in ("left", "right"):
+    state[f"{side}_eef"] = {"timestamp_ns": [t], "pose": [pose]}
+    state[f"{side}_gripper"] = {"timestamp_ns": [t], "openness": [0.5]}
 
-link.serve(infer, link.metadata(rgb=["top", "left_wrist", "right_wrist"]), "127.0.0.1", 8000)
+obs = {
+    "timestamp_ns": t,
+    "instruction": "Hold this pose",
+    "state": state,
+    "rgb": {"top": {"timestamp_ns": [t], "jpeg": [image.getvalue()]}},
+}
+request = link.validate_observation(link.unpack(link.pack(obs)), meta)
+reply = link.validate_actions(link.HoldPolicy(latency=0)(request))
+assert set(reply["state"]) == set(state)
+assert reply["state"]["left_eef"]["timestamp_ns"] == link.future_timestamps(t, 50, 30)
 ```
 
-外壳负责握手、观测与回复的结构校验、跨连接串行推理和错误回传。
+To reproduce the [timing example](policy.md#when-the-next-prediction-takes-time), continue in the same Python session. The scheduler uses seconds internally. At 100 ms the third deadline has just expired, so the next row has index 3.
+
+```python
+from rebot.policy.client import ActionTimeline, parse_actions
+
+timeline = ActionTimeline()
+timeline.accept(parse_actions(reply), observed_at=t / 1e9, now=1.1, replan_after=16 / 30)
+assert timeline.sample(1.100)[1] == 3
+assert timeline.sample(1.145)[1] == 4
+```
+
+For a loopback transport test, start `python -m rebot_policy_link --camera top --port 8001` in another terminal. Create `client = link.PolicyClient("127.0.0.1", 8001)` to send the same observation with `client.infer(obs)`, then call `client.close()`. The physical `rebot policy` command refuses this mock.
+
+To serve a model, implement `infer(observation)` returning the validated reply structure. Pass the callable and `link.metadata(rgb=required_views, rtc_prefix_steps=d)` to `link.serve(infer, meta, host, port)`. Test first requests, prefixed requests and malformed prefixes before connecting the physical controller.
